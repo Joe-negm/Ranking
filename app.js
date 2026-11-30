@@ -1614,13 +1614,21 @@ window.startSoloCrossword = async () => {
   cachedCwRow = null;
   crosswordMode = "solo";
 
-  const { data: qs, error } = await supabaseClient.from("questions").select("id, image_url, answer").limit(100);
+  const { data: qs, error } = await supabaseClient.from("questions").select("id, image_url").limit(100);
   if (error) return showToast(error.message, "error");
   if (!qs || qs.length === 0) return showToast("No questions available yet.", "error");
 
   const shuffled = [...qs].sort(() => Math.random() - 0.5).slice(0, Math.min(9, qs.length));
+  const qIds = shuffled.map(q => q.id);
+  const { data: qaRows, error: qaErr } = await supabaseClient
+    .from("question_answers")
+    .select("question_id, answer_groups")
+    .in("question_id", qIds);
+  if (qaErr) return showToast(qaErr.message, "error");
+
+  const qaMap = new Map((qaRows || []).map(r => [r.question_id, r.answer_groups]));
   cwQuestionsMap.clear();
-  shuffled.forEach(q => cwQuestionsMap.set(q.id, q));
+  shuffled.forEach(q => cwQuestionsMap.set(q.id, { ...q, answer_groups: qaMap.get(q.id) || [] }));
 
   soloState = {
     questionIds: shuffled.map(q => q.id),
@@ -1681,8 +1689,16 @@ window.submitSoloCrosswordCell = (qid, val) => {
   if (!trimmed) return;
   const q = cwQuestionsMap.get(qid);
   if (!q) return;
-  const expected = String(q.answer || "").trim().toLowerCase();
-  if (trimmed.toLowerCase() === expected) {
+  const norm = trimmed.toLowerCase();
+  const extractAnswers = (node) => {
+    if (node == null) return [];
+    if (typeof node === "string" || typeof node === "number") return [String(node).trim().toLowerCase()];
+    if (Array.isArray(node)) return node.flatMap(extractAnswers);
+    if (typeof node === "object") return Object.values(node).flatMap(extractAnswers);
+    return [];
+  };
+  const accepted = extractAnswers(q.answer_groups);
+  if (accepted.includes(norm)) {
     soloState.solved[qid] = true;
     if (Object.keys(soloState.solved).length === soloState.questionIds.length) {
       soloState.status = "completed";
