@@ -301,7 +301,10 @@
 <section id="view-teacher-reports" class="view-panel hidden">
 <div id="reports-overview">
 <div class="panel-header"><div><h2>📊 Reports &amp; Diagnostics</h2><p>Based on your students' answers on the platform and their quiz marks.</p></div>
-<button id="export-reports-btn" class="btn btn-outline btn-sm">📊 Excel</button></div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;">
+<button id="full-report-btn" class="btn btn-primary btn-sm">📄 Download full report (PDF)</button>
+<button id="export-reports-btn" class="btn btn-outline btn-sm">📊 Excel</button>
+</div></div>
 <div class="stats-row" id="reports-stats"></div>
 <div class="card mb-md"><h3>📚 How the class is doing by topic</h3><p class="muted" style="margin-top:0;">Share of attempts answered correctly. Weakest topics first.</p><div id="report-topic-bars"></div></div>
 <div class="card">
