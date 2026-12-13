@@ -2211,3 +2211,146 @@ document.getElementById("export-reports-btn")?.addEventListener("click", () => {
   const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), "Students");
   XLSX.writeFile(wb, `class-report-${new Date().toISOString().slice(0, 10)}.xlsx`);
 });
+
+
+// =====================================================================
+// --- TEACHER: FULL REPORT (all students, topic by topic, one PDF) ---
+// =====================================================================
+// jsPDF's built-in font can't write Arabic etc., so such text is drawn by the browser as a picture.
+const NON_LATIN = /[^\t\n\r\x20-\x7E\xA0-\xFF‘’“”–—•]/;
+function pdfPicText(doc, text, x, y, maxW, size) {
+  const c = document.createElement("canvas"), g = c.getContext("2d"), px = 48, font = `${px}px sans-serif`;
+  g.font = font;
+  c.width = Math.ceil(g.measureText(text).width) + 8; c.height = Math.ceil(px * 1.4);
+  g.font = font; g.textBaseline = "middle"; g.fillStyle = "#1e293b"; g.fillText(text, 4, c.height / 2);
+  let h = size * 0.3528 * 1.4, w = c.width * h / c.height;
+  if (w > maxW) { h *= maxW / w; w = maxW; }
+  doc.addImage(c.toDataURL("image/png"), "PNG", x, y, w, h);
+}
+
+function pdfTable(doc, y, head, body) {
+  doc.autoTable({
+    startY: y, head: [head], body, theme: "grid", margin: { left: 14, right: 14 },
+    headStyles: { fillColor: [15, 41, 66], textColor: 255 }, styles: { fontSize: 8.5, cellPadding: 1.8 },
+    willDrawCell: (d) => {
+      const raw = String(d.cell.raw ?? "");
+      if (NON_LATIN.test(raw)) { d.cell.picText = raw; d.cell.text = []; }
+    },
+    didDrawCell: (d) => {
+      if (d.cell.picText) pdfPicText(doc, d.cell.picText, d.cell.x + 1.5, d.cell.y + 1, d.cell.width - 3, 8.5);
+    },
+  });
+  return doc.lastAutoTable.finalY + 6;
+}
+
+function pdfLine(doc, text, y, size = 10, bold = false) {
+  if (y > 280) { doc.addPage(); y = 18; }
+  doc.setFont("helvetica", bold ? "bold" : "normal"); doc.setFontSize(size); doc.setTextColor(15, 41, 66);
+  if (NON_LATIN.test(text)) { pdfPicText(doc, text, 14, y - size * 0.35, 182, size); return y + size * 0.55; }
+  const lines = doc.splitTextToSize(text, 182);
+  doc.text(lines, 14, y);
+  return y + lines.length * size * 0.45 + 1.5;
+}
+
+const pctText = (p) => p === null || p === undefined ? "—" : `${Math.round(p)}%`;
+const avgOf = (list) => list.length ? list.reduce((a, b) => a + b, 0) / list.length : null;
+const topicLevel = (a, p) => !a ? "Not attempted" : a < RPT.minAttempts ? "Not enough data" : p >= RPT.strong ? "Strong" : p >= RPT.mid ? "Developing" : "Needs work";
+
+async function downloadFullReport() {
+  if (!rptRows.length) return showToast("No students to report on.", "error");
+  const btn = document.getElementById("full-report-btn"), label = btn.textContent;
+  btn.disabled = true;
+  try {
+    const [topRes, quizRes] = await Promise.all([
+      supabaseClient.from("topics").select("id, name").order("name"),
+      supabaseClient.from("quizzes").select("*").eq("teacher_id", currentProfile.id).order("quiz_date"),
+    ]);
+    if (topRes.error || quizRes.error) throw topRes.error || quizRes.error;
+    const topics = topRes.data || [], quizzes = quizRes.data || [];
+    const marks = quizzes.length ? await fetchAllMarks(quizzes.map(q => q.id)) : [];
+
+    const students = [...rptRows].sort((a, b) => a.full_name.localeCompare(b.full_name));
+    const reports = [];
+    for (let i = 0; i < students.length; i += 5) {   // 5 at a time, to be gentle on the server
+      btn.textContent = `Preparing ${i}/${students.length}…`;
+      reports.push(...await Promise.all(students.slice(i, i + 5).map(async s => {
+        const { data, error } = await supabaseClient.rpc("teacher_student_report", { p_student_id: s.student_id });
+        if (error) throw new Error(`${s.full_name}: ${error.message}`);
+        const all = await supabaseClient.rpc("teacher_student_questions", { p_student_id: s.student_id });
+        if (all.error) throw new Error(`${all.error.message} (have you run full_report_questions.sql in Supabase?)`);
+        return { ...data, questions: all.data || [] };
+      })));
+    }
+
+    const { jsPDF } = window.jspdf, doc = new jsPDF({ unit: "mm", format: "a4" });
+    let y = pdfLine(doc, "Full Class Report", 20, 18, true);
+    y = pdfLine(doc, `Teacher: ${currentProfile.full_name}`, y);
+    y = pdfLine(doc, `School: ${currentProfile.school_name || "—"}`, y);
+    y = pdfLine(doc, `Generated: ${new Date().toLocaleDateString("en-GB")}`, y) + 3;
+    y = pdfTable(doc, y, ["Student", "Class", "Attempts", "Accuracy", "Quiz avg", "Status"],
+      students.map(r => [r.full_name, r.class_name || "—", r.attempts, pctText(r.accuracy), pctText(r.quiz_avg_pct), r.status.label.replace(/^\S+\s/, "")]));
+    y = pdfLine(doc, "Class results by topic", y + 2, 12, true);
+    pdfTable(doc, y, ["Topic", "Attempts", "Accuracy", "Students"], topics.map(t => {
+      const c = rptTopics.find(x => x.topic_name === t.name);
+      return [t.name, c?.attempts || 0, c?.attempts ? pctText(c.accuracy) : "—", c?.students_attempted || 0];
+    }));
+
+    students.forEach((s, i) => {
+      const rep = reports[i], t = rep.totals;
+      const online = (name) => (rep.topics || []).find(x => x.name === name);
+      const myQuizzes = quizzes.flatMap(q => {
+        const all = marks.filter(m => m.quiz_id === q.id && m.mark !== null);
+        const mine = marks.find(m => m.quiz_id === q.id && m.student_id === s.student_id);
+        if (!mine || (mine.mark === null && !mine.note)) return [];
+        const pct = mine.mark === null ? null : mine.mark / q.max_mark * 100;
+        return [{ topic_id: q.topic_id, pct, row: [q.title, shortDate(q.quiz_date), mine.mark === null ? "—" : `${fmtNum(mine.mark)}/${fmtNum(q.max_mark)}`, pctText(pct), pctText(avgOf(all.map(m => m.mark / q.max_mark * 100))), mine.note || ""] }];
+      });
+      const quizHead = ["Quiz", "Date", "Mark", "%", "Class avg", "Note"];
+
+      doc.addPage();
+      let y = pdfLine(doc, s.full_name, 20, 16, true);
+      y = pdfLine(doc, `Username: ${s.username || "—"}    Class: ${s.class_name || "No class"}    Score: ${s.score ?? 0}`, y);
+      y = pdfLine(doc, `Attempts: ${t.attempts}    Correct: ${t.correct}    Questions solved: ${t.distinct_solved}/${t.distinct_attempted}    Last active: ${t.last_active ? shortDate(t.last_active) : "Never"}`, y) + 2;
+      y = pdfLine(doc, "Diagnosis", y, 12, true);
+      buildDiagnosis(rep).forEach(d => { y = pdfLine(doc, `• ${d.text}`, y, 9.5); });
+
+      y = pdfLine(doc, "All topics at a glance", y + 3, 12, true);
+      y = pdfTable(doc, y, ["Topic", "Attempts", "Correct", "Accuracy", "Solved", "Quiz avg", "Level"], topics.map(tp => {
+        const x = online(tp.name), a = Number(x?.attempts || 0), c = Number(x?.correct || 0), p = a ? c / a * 100 : null;
+        const q = avgOf(myQuizzes.filter(m => m.topic_id === tp.id && m.pct !== null).map(m => m.pct));
+        return [tp.name, a, c, pctText(p), x ? `${x.distinct_solved}/${x.distinct_attempted}` : "—", pctText(q), topicLevel(a, p)];
+      }));
+
+      topics.forEach(tp => {
+        const asked = (rep.questions || []).filter(x => x.topic_id === String(tp.id));
+        const tq = myQuizzes.filter(m => m.topic_id === tp.id);
+        if (!asked.length && !tq.length) return;
+        if (y > 255) { doc.addPage(); y = 18; }
+        y = pdfLine(doc, tp.name, y + 2, 11, true);
+        if (asked.length) y = pdfTable(doc, y, ["Question", "Tries", "Wrong", "Solved?", "Last wrong answer"],
+          asked.map(x => {
+            const m = (rep.missed || []).find(m => m.title === x.title && m.topic_name === tp.name);
+            return [x.title, x.tries, x.wrong, x.solved ? "Yes" : "Not yet", m ? fmtAnswer(m.last_wrong_answer) : "—"];
+          }));
+        if (tq.length) y = pdfTable(doc, y, quizHead, tq.map(m => m.row));
+      });
+
+      const other = myQuizzes.filter(m => !topics.some(tp => tp.id === m.topic_id));
+      if (other.length) {
+        if (y > 255) { doc.addPage(); y = 18; }
+        y = pdfLine(doc, "Quizzes without a topic", y + 2, 11, true);
+        pdfTable(doc, y, quizHead, other.map(m => m.row));
+      }
+    });
+
+    const pages = doc.getNumberOfPages();
+    for (let p = 1; p <= pages; p++) {
+      doc.setPage(p); doc.setFont("helvetica", "normal"); doc.setFontSize(8); doc.setTextColor(100, 116, 139);
+      doc.text(`Page ${p} of ${pages}`, 196, 290, { align: "right" });
+    }
+    doc.save(`full-report-${new Date().toISOString().slice(0, 10)}.pdf`);
+    showToast("Full report downloaded.", "success");
+  } catch (err) { showToast("Report failed: " + err.message, "error"); }
+  finally { btn.disabled = false; btn.textContent = label; }
+}
+document.getElementById("full-report-btn")?.addEventListener("click", downloadFullReport);
